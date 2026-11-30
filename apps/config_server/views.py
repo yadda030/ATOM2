@@ -1,12 +1,14 @@
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required
 from django.contrib import messages
-from django.http import HttpResponse, Http404
+from django.http import HttpResponse, Http404, JsonResponse
 from django.utils import timezone
 from django.forms import formset_factory
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST
 from .models import Script, ScriptVariable, MachineConfig
 from .forms import ScriptForm, ScriptVariableForm
-from apps.ranges.models import Tag
+from apps.ranges.models import Tag, ActivityLog
 import json
 import re
 
@@ -36,6 +38,50 @@ def serve_script(request, mac_address):
         return HttpResponse(content, content_type='text/plain')
     except MachineConfig.DoesNotExist:
         raise Http404
+
+
+@csrf_exempt
+@require_POST
+def report_checkin(request, mac_address):
+    """Receive boot script execution status and optional log output from a deployed VM."""
+    config = MachineConfig.objects.select_related('deployed_vm__deployment__user').filter(
+        mac_address__iexact=mac_address
+    ).first()
+    if config is None:
+        raise Http404
+
+    payload = {}
+    if request.content_type and 'application/json' in request.content_type:
+        try:
+            payload = json.loads(request.body.decode('utf-8') or '{}')
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+    else:
+        payload = request.POST
+
+    status_val = (payload.get('status') or 'success').strip().lower()
+    valid_statuses = dict(MachineConfig.CHECKIN_STATUS_CHOICES)
+    if status_val not in valid_statuses:
+        return JsonResponse({'error': 'Invalid status'}, status=400)
+
+    log_text = str(payload.get('log') or '')[:16384]
+
+    config.has_checked_in = True
+    config.last_checkin = timezone.now()
+    config.checkin_status = status_val
+    config.checkin_log = log_text
+    config.save(update_fields=['has_checked_in', 'last_checkin', 'checkin_status', 'checkin_log'])
+
+    vm = config.deployed_vm
+    if vm and vm.deployment and vm.deployment.user:
+        event_type = 'vm_failed' if status_val == 'failed' else 'vm_checkin'
+        ActivityLog.objects.create(
+            user=vm.deployment.user,
+            event_type=event_type,
+            message=f"VM '{vm.name}' reported boot status: {status_val}.",
+        )
+
+    return JsonResponse({'status': status_val, 'mac_address': config.mac_address})
 
 
 @login_required

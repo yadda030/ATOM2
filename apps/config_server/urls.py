@@ -3,6 +3,7 @@ from . import views
 
 urlpatterns = [
     path('script/<str:mac_address>/', views.serve_script, name='serve_script'),
+    path('checkin/<str:mac_address>/', views.report_checkin, name='report_checkin'),
     path('scripts/raw/<str:identifier>/', views.serve_script_raw, name='serve_script_raw'),  # ← move to top
     path('scripts/', views.script_list, name='script_list'),
     path('scripts/new/', views.script_edit, name='script_new'),

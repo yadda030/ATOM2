@@ -72,11 +72,24 @@ class ScriptVariable(models.Model):
 
 
 class MachineConfig(models.Model):
+    CHECKIN_STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('running', 'Running'),
+        ('success', 'Success'),
+        ('failed', 'Failed'),
+    ]
+
     deployed_vm = models.OneToOneField(DeployedVM, on_delete=models.CASCADE, related_name='machine_config')
     mac_address = models.CharField(max_length=17, unique=True)
     config_script = models.TextField(help_text="Rendered script served to VM on boot")
     has_checked_in = models.BooleanField(default=False)
     last_checkin = models.DateTimeField(null=True, blank=True)
+    checkin_status = models.CharField(
+        max_length=20,
+        choices=CHECKIN_STATUS_CHOICES,
+        default='pending',
+    )
+    checkin_log = models.TextField(blank=True, default='', help_text="Optional output/error log reported by VM")
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):

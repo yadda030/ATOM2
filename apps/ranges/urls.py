@@ -10,6 +10,8 @@ urlpatterns = [
     path('templates/<int:pk>/step4/', views.template_step4, name='template_step4'),
     path('templates/<int:pk>/view/', views.template_view, name='template_view'),
     path('templates/<int:pk>/delete/', views.template_delete, name='template_delete'),
+    path('templates/<int:pk>/export/', views.template_export, name='template_export'),
+    path('templates/import/', views.template_import, name='template_import'),
     # Network CRUD
     path('templates/<int:pk>/networks/add/', views.network_add, name='network_add'),
     path('templates/<int:pk>/networks/<int:net_pk>/edit/', views.network_edit, name='network_edit'),

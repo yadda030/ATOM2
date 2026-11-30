@@ -85,3 +85,16 @@ class ConfigServerViewsTests(TestCase):
         self.assertEqual(import_resp.status_code, 302)
         imported = Script.objects.get(name='PS Setup (imported)')
         self.assertEqual(imported.script_language, 'powershell')
+
+    def test_report_checkin_updates_status_and_log(self):
+        url = reverse('report_checkin', kwargs={'mac_address': 'aa:bb:cc:dd:ee:ff'})
+        resp = self.client.post(
+            url,
+            data=json.dumps({'status': 'failed', 'log': 'apt-get failed'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.config.refresh_from_db()
+        self.assertTrue(self.config.has_checked_in)
+        self.assertEqual(self.config.checkin_status, 'failed')
+        self.assertEqual(self.config.checkin_log, 'apt-get failed')

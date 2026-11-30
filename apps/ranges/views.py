@@ -674,3 +674,209 @@ def range_header_partial(request, pk):
     return render(request, 'ranges/partials/range_header_partial.html', {
         'deployment': deployment,
     })
+
+
+@login_required
+def template_export(request, pk):
+    """Export a RangeTemplate (networks, VMs, NICs, and linked scripts) as JSON."""
+    template = get_object_or_404(RangeTemplate, pk=pk)
+    if template.created_by != request.user and not template.is_public:
+        messages.error(request, 'You do not have permission to export this template.')
+        return redirect('template_list')
+
+    import re
+
+    scripts_payload = {}
+    vm_list = []
+    for vm in template.vm_templates.select_related('config_script').prefetch_related('network_interfaces__network'):
+        script_key = None
+        if vm.config_script:
+            s = vm.config_script
+            script_key = str(s.pk)
+            if script_key not in scripts_payload:
+                scripts_payload[script_key] = {
+                    'name': s.name,
+                    'description': s.description or '',
+                    'script_type': s.script_type,
+                    'script_language': s.script_language,
+                    'content': s.content,
+                    'variables': [
+                        {
+                            'key': v.key,
+                            'variable_type': v.variable_type,
+                            'default_value': v.default_value or '',
+                            'description': v.description or '',
+                            'required': v.required,
+                            'is_system': v.is_system,
+                        }
+                        for v in s.variables.all()
+                    ],
+                }
+        vm_list.append({
+            'name': vm.name,
+            'proxmox_template_id': vm.proxmox_template_id,
+            'node': vm.node,
+            'cores': vm.cores,
+            'memory': vm.memory,
+            'vm_role': vm.vm_role,
+            'notes': vm.notes or '',
+            'config_script_ref': script_key,
+            'network_interfaces': [
+                {
+                    'network_name': iface.network.name if iface.network else None,
+                    'interface_index': iface.interface_index,
+                    'manual_vnet': iface.manual_vnet,
+                    'vlan_tag': iface.vlan_tag,
+                    'firewall': iface.firewall,
+                }
+                for iface in vm.network_interfaces.all()
+            ],
+        })
+
+    payload = {
+        'atom2_template_export': True,
+        'version': 1,
+        'name': template.name,
+        'description': template.description or '',
+        'tags': list(template.tags.values_list('name', flat=True)),
+        'networks': [
+            {
+                'name': net.name,
+                'proxmox_sdn_zone': net.proxmox_sdn_zone,
+                'proxmox_sdn_vnet': net.proxmox_sdn_vnet,
+                'subnet': net.subnet,
+                'gateway': net.gateway,
+                'auto_assign_ips': net.auto_assign_ips,
+            }
+            for net in template.networks.all()
+        ],
+        'scripts': scripts_payload,
+        'vm_templates': vm_list,
+    }
+
+    safe_name = re.sub(r'[^a-z0-9_-]+', '_', template.name.lower()).strip('_') or 'template'
+    response = HttpResponse(json.dumps(payload, indent=2), content_type='application/json')
+    response['Content-Disposition'] = f'attachment; filename="{safe_name}.json"'
+    return response
+
+
+@login_required
+def template_import(request):
+    """Import a RangeTemplate JSON export into the current user's templates."""
+    if request.method != 'POST':
+        return redirect('template_list')
+
+    uploaded_file = request.FILES.get('import_file')
+    if not uploaded_file:
+        messages.error(request, 'No file uploaded.')
+        return redirect('template_list')
+
+    try:
+        payload = json.loads(uploaded_file.read().decode('utf-8'))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        messages.error(request, 'Invalid file — could not parse JSON.')
+        return redirect('template_list')
+
+    if not payload.get('atom2_template_export'):
+        messages.error(request, 'Invalid file — not an Atom2 range template export.')
+        return redirect('template_list')
+
+    from django.db import transaction
+    from .models import VMTemplateNetwork
+    from apps.config_server.models import Script, ScriptVariable
+
+    name = payload.get('name', 'Imported Template')
+    if RangeTemplate.objects.filter(name=name, created_by=request.user).exists():
+        base_name = f"{name} (imported)"
+        name = base_name
+        counter = 2
+        while RangeTemplate.objects.filter(name=name, created_by=request.user).exists():
+            name = f"{base_name} {counter}"
+            counter += 1
+
+    valid_roles = dict(VMTemplate.VM_ROLE_CHOICES)
+    valid_langs = dict(Script.SCRIPT_LANGUAGES)
+
+    with transaction.atomic():
+        template = RangeTemplate.objects.create(
+            name=name,
+            description=payload.get('description', ''),
+            created_by=request.user,
+            is_public=False,
+        )
+
+        for tag_name in payload.get('tags', []):
+            tag_name = tag_name.strip()
+            if tag_name:
+                tag, _ = Tag.objects.get_or_create(name=tag_name)
+                template.tags.add(tag)
+
+        net_map = {}
+        for net_data in payload.get('networks', []):
+            net = RangeTemplateNetwork.objects.create(
+                range_template=template,
+                name=net_data.get('name', 'LAN'),
+                proxmox_sdn_zone=net_data.get('proxmox_sdn_zone', ''),
+                proxmox_sdn_vnet=net_data.get('proxmox_sdn_vnet', ''),
+                subnet=net_data.get('subnet', ''),
+                gateway=net_data.get('gateway', ''),
+                auto_assign_ips=net_data.get('auto_assign_ips', True),
+            )
+            net_map[net.name] = net
+
+        script_map = {}
+        for ref, s_data in (payload.get('scripts') or {}).items():
+            lang = s_data.get('script_language', 'bash')
+            if lang not in valid_langs:
+                lang = 'bash'
+            script = Script.objects.create(
+                name=s_data.get('name', 'Imported Script'),
+                description=s_data.get('description', ''),
+                script_type=s_data.get('script_type', 'config'),
+                script_language=lang,
+                content=s_data.get('content', ''),
+                created_by=request.user,
+                visibility='private',
+            )
+            for v in s_data.get('variables', []):
+                ScriptVariable.objects.create(
+                    script=script,
+                    key=v.get('key', ''),
+                    variable_type=v.get('variable_type', 'string'),
+                    default_value=v.get('default_value', '') or None,
+                    description=v.get('description', '') or None,
+                    required=v.get('required', True),
+                    is_system=v.get('is_system', False),
+                )
+            script_map[str(ref)] = script
+
+        for vm_data in payload.get('vm_templates', []):
+            role = vm_data.get('vm_role', 'standard')
+            if role not in valid_roles:
+                role = 'standard'
+            vm_tmpl = VMTemplate.objects.create(
+                range_template=template,
+                name=vm_data.get('name', 'vm'),
+                proxmox_template_id=vm_data.get('proxmox_template_id', 100),
+                node=vm_data.get('node', ''),
+                cores=vm_data.get('cores', 2),
+                memory=vm_data.get('memory', 2048),
+                vm_role=role,
+                notes=vm_data.get('notes', ''),
+                config_script=script_map.get(str(vm_data.get('config_script_ref'))),
+            )
+            for iface in vm_data.get('network_interfaces', []):
+                idx = iface.get('interface_index', 1)
+                if idx == 0:
+                    continue
+                VMTemplateNetwork.objects.create(
+                    vm_template=vm_tmpl,
+                    network=net_map.get(iface.get('network_name')),
+                    interface_index=idx,
+                    manual_vnet=iface.get('manual_vnet'),
+                    vlan_tag=iface.get('vlan_tag'),
+                    firewall=iface.get('firewall', True),
+                )
+
+    messages.success(request, f'Template "{name}" imported successfully.')
+    return redirect('template_list')

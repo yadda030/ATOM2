@@ -37,6 +37,12 @@ class RangeTemplateNetwork(models.Model):
 
 
 class VMTemplate(models.Model):
+    VM_ROLE_CHOICES = [
+        ('standard', 'Standard VM'),
+        ('gray_matter', 'Gray-Matter WAN Appliance'),
+        ('ghosts', 'GHOSTS NPC Server'),
+    ]
+
     range_template = models.ForeignKey(RangeTemplate, on_delete=models.CASCADE, related_name='vm_templates')
     name = models.CharField(max_length=255)
     proxmox_template_id = models.IntegerField(help_text="Proxmox template VMID")
@@ -44,6 +50,12 @@ class VMTemplate(models.Model):
     cores = models.IntegerField(default=2)
     memory = models.IntegerField(default=2048, help_text="Memory in MB")
     config_script = models.ForeignKey('config_server.Script', on_delete=models.SET_NULL, null=True, blank=True)
+    vm_role = models.CharField(
+        max_length=32,
+        choices=VM_ROLE_CHOICES,
+        default='standard',
+        help_text="Special appliance role for automated wiring and status checks",
+    )
     notes = models.TextField(blank=True, null=True)
 
     def __str__(self):

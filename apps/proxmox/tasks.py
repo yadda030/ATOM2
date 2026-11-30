@@ -227,7 +227,7 @@ def deploy_range(deployment_id):
                                 nic_parts = [f'virtio,bridge={vnet}']
                                 if iface.vlan_tag:
                                     nic_parts.append(f'tag={iface.vlan_tag}')
-                                if not iface.firewall:
+                                if not iface.firewall or vm_template.vm_role == 'gray_matter':
                                     nic_parts.append('firewall=0')
                                 nic_config[nic_key] = ','.join(nic_parts)
 
