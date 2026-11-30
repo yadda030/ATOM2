@@ -55,6 +55,7 @@ class VMTemplateNetwork(models.Model):
     interface_index = models.IntegerField(default=1, help_text="NIC index — starts at 1 (net1). net0 is reserved for management.")
     manual_vnet = models.CharField(max_length=255, blank=True, null=True)
     vlan_tag = models.PositiveSmallIntegerField(null=True, blank=True)
+    firewall = models.BooleanField(default=True, help_text="Enable Proxmox NIC firewall (disable for WAN/router/AnyIP appliances)")
 
     def clean(self):
         if self.interface_index == 0:

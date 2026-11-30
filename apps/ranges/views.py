@@ -4,10 +4,13 @@ from django.contrib import messages
 from .models import RangeTemplate, RangeTemplateNetwork, VMTemplate, Tag, RangeDeployment, DeployedVM
 from .forms import RangeTemplateForm, RangeTemplateNetworkForm, VMTemplateForm
 from apps.proxmox.services import get_nodes, get_templates, get_sdn_zones, get_sdn_vnets, get_pools
-from apps.proxmox.tasks import deploy_range, teardown_range
+from apps.proxmox.tasks import deploy_range, teardown_range, start_range, stop_range
 import json
+import logging
 from django.db.models import Q
 from django.http import HttpResponse, Http404
+
+logger = logging.getLogger(__name__)
 
 def get_proxmox_data(user):
     proxmox_nodes = []
@@ -506,7 +509,7 @@ def range_detail(request, pk):
     try:
         diagram = build_deployment_diagram(deployment)
     except Exception as e:
-        print(f"DIAGRAM ERROR: {e}")
+        logger.exception("Failed to build diagram for deployment %s: %s", deployment.pk, e)
 
     context = {
         'deployment': deployment,
@@ -520,18 +523,8 @@ def range_detail(request, pk):
 def range_start(request, pk):
     deployment = get_object_or_404(RangeDeployment, pk=pk, user=request.user)
     if request.method == 'POST':
-        from apps.proxmox.services import start_vm
-        for vm in deployment.vms.all():
-            if vm.proxmox_vmid and vm.status == 'stopped':
-                try:
-                    start_vm(request.user, vm.node, vm.proxmox_vmid)
-                    vm.status = 'running'
-                    vm.save()
-                except Exception:
-                    pass
-        deployment.status = 'running'
-        deployment.save()
-        messages.success(request, f'{deployment.name} started.')
+        start_range.delay(deployment.pk)
+        messages.success(request, f'Starting {deployment.name}...')
     return redirect('range_detail', pk=pk)
 
 
@@ -539,18 +532,8 @@ def range_start(request, pk):
 def range_stop(request, pk):
     deployment = get_object_or_404(RangeDeployment, pk=pk, user=request.user)
     if request.method == 'POST':
-        from apps.proxmox.services import stop_vm
-        for vm in deployment.vms.all():
-            if vm.proxmox_vmid and vm.status == 'running':
-                try:
-                    stop_vm(request.user, vm.node, vm.proxmox_vmid)
-                    vm.status = 'stopped'
-                    vm.save()
-                except Exception:
-                    pass
-        deployment.status = 'stopped'
-        deployment.save()
-        messages.success(request, f'{deployment.name} stopped.')
+        stop_range.delay(deployment.pk)
+        messages.success(request, f'Stopping {deployment.name}...')
     return redirect('range_detail', pk=pk)
 
 
@@ -577,6 +560,12 @@ def range_archive(request, pk):
 def range_delete(request, pk):
     deployment = get_object_or_404(RangeDeployment, pk=pk, user=request.user)
     if request.method == 'POST':
+        if deployment.vms.filter(proxmox_vmid__isnull=False).exists():
+            messages.error(
+                request,
+                'Cannot delete a range that still has Proxmox VMs. Use Destroy first.',
+            )
+            return redirect('range_detail', pk=pk)
         deployment.delete()
         messages.success(request, 'Range deleted.')
     return redirect('range_list')
@@ -670,7 +659,7 @@ def range_detail_partial(request, pk):
     try:
         diagram = build_deployment_diagram(deployment)
     except Exception as e:
-        print(f"DIAGRAM ERROR: {e}")
+        logger.exception("Failed to build diagram for deployment %s: %s", deployment.pk, e)
 
     return render(request, 'ranges/partials/range_detail_partial.html', {
         'deployment': deployment,

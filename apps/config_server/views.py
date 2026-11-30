@@ -8,28 +8,31 @@ from .models import Script, ScriptVariable, MachineConfig
 from .forms import ScriptForm, ScriptVariableForm
 from apps.ranges.models import Tag
 import json
+import re
+
+
+def _normalize_line_endings(content, language=None):
+    """Normalize line endings based on script language (CRLF for PowerShell, LF otherwise)."""
+    normalized = content.replace('\r\n', '\n').replace('\r', '\n')
+    if language == 'powershell':
+        return normalized.replace('\n', '\r\n')
+    return normalized
 
 
 def serve_script(request, mac_address):
     try:
-        config = MachineConfig.objects.get(mac_address=mac_address)
+        config = MachineConfig.objects.select_related(
+            'deployed_vm__vm_template__config_script'
+        ).get(mac_address__iexact=mac_address)
         config.has_checked_in = True
         config.last_checkin = timezone.now()
-        config.save()
+        config.save(update_fields=['has_checked_in', 'last_checkin'])
 
-        content = config.config_script
-
-        # Normalise line endings based on script language
+        language = None
         if config.deployed_vm and config.deployed_vm.vm_template and config.deployed_vm.vm_template.config_script:
             language = config.deployed_vm.vm_template.config_script.script_language
-            if language == 'powershell':
-                content = content.replace('\r\n', '\n').replace('\r', '\n').replace('\n', '\r\n')
-            else:
-                content = content.replace('\r\n', '\n').replace('\r', '\n')
-        else:
-            # No language info available — default to Unix
-            content = content.replace('\r\n', '\n').replace('\r', '\n')
 
+        content = _normalize_line_endings(config.config_script, language)
         return HttpResponse(content, content_type='text/plain')
     except MachineConfig.DoesNotExist:
         raise Http404
@@ -157,19 +160,20 @@ def script_delete(request, pk):
     return redirect('script_list')
 
 def serve_script_raw(request, identifier):
+    public_vis = ('public_view', 'public_edit')
     try:
         pk = int(identifier)
-        script = get_object_or_404(Script, pk=pk, visibility__in=('public_view', 'public_edit'))
+        script = get_object_or_404(Script, pk=pk, visibility__in=public_vis)
     except ValueError:
-        script = get_object_or_404(Script, name=identifier, visibility__in=('public_view', 'public_edit'))
+        script = (
+            Script.objects.filter(name=identifier, visibility__in=public_vis)
+            .order_by('-updated_at')
+            .first()
+        )
+        if script is None:
+            raise Http404
 
-    content = script.content  # ← this line was missing
-
-    if script.script_language == 'powershell':
-        content = content.replace('\r\n', '\n').replace('\r', '\n').replace('\n', '\r\n')
-    else:
-        content = content.replace('\r\n', '\n').replace('\r', '\n')
-
+    content = _normalize_line_endings(script.content, script.script_language)
     return HttpResponse(content, content_type='text/plain')
 
 @login_required
@@ -186,6 +190,7 @@ def script_export(request, pk):
         'name': script.name,
         'description': script.description or '',
         'script_type': script.script_type,
+        'script_language': script.script_language,
         'visibility': script.visibility,
         'tags': list(script.tags.values_list('name', flat=True)),
         'variables': [
@@ -201,7 +206,8 @@ def script_export(request, pk):
         'content': script.content,
     }
 
-    filename = script.name.replace(' ', '_').lower() + '.json'
+    safe_name = re.sub(r'[^a-z0-9_-]+', '_', script.name.lower()).strip('_') or 'script'
+    filename = f'{safe_name}.json'
     response = HttpResponse(
         json.dumps(payload, indent=2),
         content_type='application/json',
@@ -241,11 +247,17 @@ def script_import(request):
             name = f"{base_name} {counter}"
             counter += 1
 
+    valid_languages = dict(Script.SCRIPT_LANGUAGES)
+    script_language = payload.get('script_language', 'bash')
+    if script_language not in valid_languages:
+        script_language = 'bash'
+
     # Create script — always private on import
     script = Script.objects.create(
         name=name,
         description=payload.get('description', ''),
         script_type=payload.get('script_type', 'config'),
+        script_language=script_language,
         content=payload.get('content', ''),
         created_by=request.user,
         visibility='private',

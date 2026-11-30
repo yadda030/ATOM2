@@ -1,3 +1,4 @@
+import logging
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required
 from django.contrib import messages
@@ -5,6 +6,7 @@ from django.contrib.auth import get_user_model
 from django.http import HttpResponse, JsonResponse
 from .models import Conversation, Message
 
+logger = logging.getLogger(__name__)
 User = get_user_model()
 
 
@@ -20,19 +22,18 @@ def _get_conversations(user):
 
 @login_required
 def unread_count(request):
-    from .models import Conversation
-    total_unread = 0
-    for conv in Conversation.objects.filter(participants=request.user):
-        total_unread += conv.messages.filter(is_read=False).exclude(sender=request.user).count()
+    total_unread = (
+        Message.objects.filter(conversation__participants=request.user, is_read=False)
+        .exclude(sender=request.user)
+        .count()
+    )
 
     # Return JSON for navbar fetch, HTML for HTMX
     if request.headers.get('HX-Request'):
         if total_unread:
             return HttpResponse(f'<span class="unread-badge">{total_unread}</span>')
         return HttpResponse('')
-    else:
-        from django.http import JsonResponse
-        return JsonResponse({'count': total_unread})
+    return JsonResponse({'count': total_unread})
 
 @login_required
 def inbox(request, pk=None):
@@ -89,9 +90,7 @@ def thread_partial(request, pk):
             'presence': presence,
         })
     except Exception as e:
-        import traceback
-        print(f"THREAD PARTIAL ERROR: {e}")
-        print(traceback.format_exc())
+        logger.exception("THREAD PARTIAL ERROR: %s", e)
         raise
 
 

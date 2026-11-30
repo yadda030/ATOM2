@@ -5,10 +5,12 @@ from apps.ranges.models import RangeDeployment, DeployedVM
 from apps.ranges.models import DeployedVMNIC
 from apps.config_server.models import MachineConfig
 from . import services
+import logging
 import time
 from channels.layers import get_channel_layer
 from asgiref.sync import async_to_sync
 
+logger = logging.getLogger(__name__)
 User = get_user_model()
 
 
@@ -137,8 +139,8 @@ def deploy_range(deployment_id):
                     message=f"Deployment failed validation: {_sanitize_error(', '.join(warnings))}"
                 )
                 return f"Deployment failed validation: {warnings}"
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("Template validation check skipped for deployment %s: %s", deployment_id, e)
 
         deployment.status = 'deploying'
         deployment.save()
@@ -222,15 +224,17 @@ def deploy_range(deployment_id):
 
                             if vnet:
                                 nic_key = f'net{iface.interface_index}'
+                                nic_parts = [f'virtio,bridge={vnet}']
                                 if iface.vlan_tag:
-                                    nic_config[nic_key] = f'virtio,bridge={vnet},tag={iface.vlan_tag}'
-                                else:
-                                    nic_config[nic_key] = f'virtio,bridge={vnet}'
+                                    nic_parts.append(f'tag={iface.vlan_tag}')
+                                if not iface.firewall:
+                                    nic_parts.append('firewall=0')
+                                nic_config[nic_key] = ','.join(nic_parts)
 
                         if nic_config:
                             services.update_vm_config(user, vm_node, newid, **nic_config)
                 except Exception as e:
-                    print(f"Warning: Could not configure network interfaces for {vm_template.name}: {e}")
+                    logger.warning("Could not configure network interfaces for %s: %s", vm_template.name, e)
 
                 # Assign to pool if specified
                 if deployment.proxmox_pool:
@@ -238,7 +242,7 @@ def deploy_range(deployment_id):
                         proxmox = services.get_proxmox_connection(user)
                         proxmox.pools(deployment.proxmox_pool).put(vms=str(newid))
                     except Exception as e:
-                        print(f"Warning: Could not add VM to pool: {e}")
+                        logger.warning("Could not add VM %s to pool %s: %s", newid, deployment.proxmox_pool, e)
 
                 # Get VM config to capture all MAC addresses
                 config = services.get_vm_config(user, vm_node, newid)
@@ -307,7 +311,7 @@ def deploy_range(deployment_id):
                 )
 
             except Exception as e:
-                print(f"Error deploying VM {vm_template.name}: {e}")
+                logger.error("Error deploying VM %s: %s", vm_template.name, e)
                 ActivityLog.objects.create(
                     user=user,
                     event_type='deployment_failed',
@@ -321,6 +325,26 @@ def deploy_range(deployment_id):
                         deployment=deployment,
                         vm_template=vm_template
                     ).update(status='error')
+
+        vm_statuses = set(deployment.vms.values_list('status', flat=True))
+        if vm_statuses == {'error'} or not vm_statuses:
+            deployment.status = 'error'
+            deployment.save()
+            ActivityLog.objects.create(
+                user=user,
+                event_type='deployment_failed',
+                message=f"Range '{deployment.name}' failed to deploy."
+            )
+            return f"Deployment {deployment.name} failed"
+        elif 'error' in vm_statuses:
+            deployment.status = 'fragmented'
+            deployment.save()
+            ActivityLog.objects.create(
+                user=user,
+                event_type='deployment_failed',
+                message=f"Range '{deployment.name}' deployed with errors (fragmented)."
+            )
+            return f"Deployment {deployment.name} fragmented"
 
         deployment.status = 'running'
         deployment.save()
@@ -355,25 +379,28 @@ def teardown_range(deployment_id):
         deployment.save()
 
         vms = deployment.vms.all()
-        print(f"Tearing down {deployment.name} — {vms.count()} VMs found")
+        logger.info("Tearing down %s — %d VMs found", deployment.name, vms.count())
 
         for vm in vms:
-            print(f"VM: {vm.name} — VMID: {vm.proxmox_vmid} — Status: {vm.status}")
+            logger.info("Tearing down VM: %s (VMID: %s, Status: %s)", vm.name, vm.proxmox_vmid, vm.status)
             if not vm.proxmox_vmid:
                 vm.delete()
                 continue
             try:
                 if vm.status == 'running':
-                    services.stop_vm(user, vm.node, vm.proxmox_vmid)
-                    time.sleep(5)
+                    stop_upid = services.stop_vm(user, vm.node, vm.proxmox_vmid)
+                    if isinstance(stop_upid, str) and stop_upid.startswith('UPID:'):
+                        _wait_for_task(user, vm.node, stop_upid, timeout=60, interval=2)
+                    else:
+                        time.sleep(2)
                 services.delete_vm(user, vm.node, vm.proxmox_vmid)
                 vm.delete()
-                print(f"Deleted {vm.name} successfully")
+                logger.info("Deleted %s successfully", vm.name)
             except Exception as e:
                 error_msg = str(e)
-                print(f"Error deleting {vm.name}: {error_msg}")
+                logger.error("Error deleting %s: %s", vm.name, error_msg)
                 if '500' in error_msg or 'does not exist' in error_msg or '404' in error_msg:
-                    print(f"VM {vm.name} already gone from Proxmox — removing database record")
+                    logger.info("VM %s already gone from Proxmox — removing database record", vm.name)
                     vm.delete()
                 else:
                     vm.status = 'error'
@@ -408,6 +435,56 @@ def teardown_range(deployment_id):
         except Exception:
             pass
         return f"Error tearing down range: {str(e)}"
+
+
+def _set_range_power(deployment_id, target_status):
+    """Start or stop all eligible VMs in a deployment and push status updates."""
+    from apps.ranges.models import RangeDeployment, ActivityLog
+    try:
+        deployment = RangeDeployment.objects.get(id=deployment_id)
+    except RangeDeployment.DoesNotExist:
+        return f"Deployment {deployment_id} not found"
+
+    user = deployment.user
+    if target_status == 'running':
+        from_status, action_fn, verb = 'stopped', services.start_vm, 'started'
+    else:
+        from_status, action_fn, verb = 'running', services.stop_vm, 'stopped'
+
+    errors = []
+    for vm in deployment.vms.all():
+        if vm.proxmox_vmid and vm.status == from_status:
+            try:
+                action_fn(user, vm.node, vm.proxmox_vmid)
+                vm.status = target_status
+                vm.save()
+            except Exception as e:
+                logger.warning("Failed to set VM %s to %s: %s", vm.name, target_status, e)
+                errors.append(vm.name)
+
+    if errors:
+        deployment.status = 'fragmented'
+        deployment.save()
+        ActivityLog.objects.create(
+            user=user,
+            event_type='deployment_failed',
+            message=f"Range '{deployment.name}' partially {verb}; failed VMs: {', '.join(errors)}."
+        )
+        return f"Range {deployment.name} partially {verb}"
+
+    deployment.status = target_status
+    deployment.save()
+    return f"Range {deployment.name} {verb}"
+
+
+@shared_task
+def start_range(deployment_id):
+    return _set_range_power(deployment_id, 'running')
+
+
+@shared_task
+def stop_range(deployment_id):
+    return _set_range_power(deployment_id, 'stopped')
 
 
 # --- Helper functions ---
@@ -461,7 +538,7 @@ def _get_next_vmid(user):
 
         used_vmids = cluster_vmids | db_vmids
 
-        for vmid in range(vmid_min, vmid_max):
+        for vmid in range(vmid_min, vmid_max + 1):
             if vmid not in used_vmids:
                 return vmid
 
@@ -526,7 +603,7 @@ def _render_script(deployed_vm, script):
         context_data[var.key] = var.value
 
     template = Template(script.content)
-    context = Context(context_data)
+    context = Context(context_data, autoescape=False)
     rendered = template.render(context)
 
     # Normalise line endings based on script language

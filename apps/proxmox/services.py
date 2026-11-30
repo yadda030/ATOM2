@@ -1,7 +1,7 @@
 from proxmoxer import ProxmoxAPI
 
 
-def get_proxmox_connection(user):
+def get_proxmox_connection(user, timeout=10):
     if not user.has_proxmox_credentials():
         raise ValueError("User does not have Proxmox credentials configured.")
 
@@ -10,7 +10,8 @@ def get_proxmox_connection(user):
         user=user.proxmox_user,
         token_name=user.proxmox_token_name,
         token_value=user.proxmox_token_value,
-        verify_ssl=False
+        verify_ssl=False,
+        timeout=timeout,
     )
 
     return proxmox
@@ -219,3 +220,37 @@ def validate_range_template(user, template):
         warnings.append(f"Could not connect to Proxmox: {str(e)}")
 
     return warnings
+
+
+def get_vm_guest_ips(user, node, vmid):
+    """
+    Query QEMU guest agent for non-loopback IPv4 addresses.
+    Returns a dict of {MAC_UPPER: [ip, ...]} or {} if unavailable.
+    """
+    proxmox = get_proxmox_connection(user)
+    data = proxmox.nodes(node).qemu(vmid).agent('network-get-interfaces').get()
+    interfaces = data.get('result', []) if isinstance(data, dict) else []
+    mac_ips = {}
+    for iface in interfaces:
+        mac = (iface.get('hardware-address') or '').upper()
+        ips = []
+        for addr in iface.get('ip-addresses', []):
+            if addr.get('ip-address-type') == 'ipv4':
+                ip = addr.get('ip-address', '')
+                if ip and not ip.startswith('127.'):
+                    ips.append(ip)
+        if mac and ips:
+            mac_ips[mac] = ips
+    return mac_ips
+
+
+def get_vm_ip(user, node, vmid, mac_address=None):
+    """Return the first non-loopback IPv4 address for a VM (optionally matched by MAC)."""
+    mac_ips = get_vm_guest_ips(user, node, vmid)
+    if mac_address:
+        ips = mac_ips.get(mac_address.upper(), [])
+        return ips[0] if ips else None
+    for ips in mac_ips.values():
+        if ips:
+            return ips[0]
+    return None
